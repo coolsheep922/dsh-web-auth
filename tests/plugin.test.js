@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { apply } from '../index.js'
 import { hashPassword } from '../src/session.js'
 
-const HOST = 'localhost:3080'
+const HOST = 'example.test:20443'
 const PASSWORD = 's3cret-pass'
 
 const silent = { info() {}, warn() {}, error() {} }
@@ -112,7 +112,7 @@ test('an unauthenticated index request redirects to /login without leaking the t
   const { connection, effects } = await setup()
   const res = response()
   const admitted = connection.browserAuth.authorizeIndex(
-    fetchRequest('https://localhost:3080/reports?token=leak'),
+    fetchRequest('https://example.test:20443/reports?token=leak'),
     res,
   )
   assert.equal(admitted, false)
@@ -418,7 +418,7 @@ test('every redirect stays relative so a prefix mount keeps the flow inside it',
   const locations = []
 
   const index = response()
-  connection.browserAuth.authorizeIndex(fetchRequest('https://localhost:3080/session/1'), index)
+  connection.browserAuth.authorizeIndex(fetchRequest('https://example.test:20443/session/1'), index)
   locations.push(index.out.headers.location)
 
   const page = response()

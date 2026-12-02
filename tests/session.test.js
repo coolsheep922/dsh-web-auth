@@ -16,7 +16,7 @@ import {
 
 const HASH = await hashPassword('correct horse battery staple')
 const SECRET = deriveSessionSecret(HASH, Buffer.alloc(32, 7))
-const HOST = 'localhost:3080'
+const HOST = 'example.test:20443'
 const NOW = 1_800_000_000_000
 const MAX_AGE = 7 * 24 * 60 * 60 * 1000
 

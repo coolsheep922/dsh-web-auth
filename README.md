@@ -59,7 +59,7 @@ printf '%s' '你的密码' | node tools/hash-password.js --stdin
 ### 方式 A：按 bundle 安装（需要 pnpm）
 
 ```bash
-dsh plugin --profile web add link:/home/ubuntu/dsh-web-auth
+dsh plugin --profile web add link:$HOME/dsh-web-auth
 ```
 
 安装后 bundle 自带的 patch 会插入 `dsh-web-auth` 这一行，再在
@@ -109,6 +109,8 @@ journalctl -u dsh -n 50 --no-pager
 说明配置没生效，此时原生 token 鉴权仍然可用（见下面的兜底）。
 
 ## 验证
+
+下面的 `localhost:3080` 是占位地址，换成你自己的监听地址；HTTPS 自签证书时保留 `-k`。
 
 ```bash
 # 未登录打开首页：303 到 /login
