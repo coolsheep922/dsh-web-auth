@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Web 密码登录",
+    "description": "把 dsh web 的启动 token 换成一个用户名加密码的登录页，登录后使用签名会话 Cookie。"
+  }
+}

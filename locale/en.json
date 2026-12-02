@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Web password login",
+    "description": "Replaces the launch-token gate for dsh web with a username and password sign-in page and a signed session cookie."
+  }
+}

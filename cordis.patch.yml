@@ -1,0 +1,11 @@
+# Inserts the password gate into the web profile.
+# Configure it from the profile's own cordis.patch.yml with a row override:
+#
+#   - id: dsh-web-auth
+#     config:
+#       username: admin
+#       passwordHash: 'scrypt$...'
+#
+- insert:
+    - id: dsh-web-auth
+      name: dsh-web-auth
