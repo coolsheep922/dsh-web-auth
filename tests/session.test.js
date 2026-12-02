@@ -15,7 +15,7 @@ import {
 } from '../src/session.js'
 
 const HASH = await hashPassword('correct horse battery staple')
-const SECRET = deriveSessionSecret(HASH)
+const SECRET = deriveSessionSecret(HASH, Buffer.alloc(32, 7))
 const HOST = 'localhost:3080'
 const NOW = 1_800_000_000_000
 const MAX_AGE = 7 * 24 * 60 * 60 * 1000

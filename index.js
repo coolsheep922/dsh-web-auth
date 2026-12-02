@@ -13,8 +13,13 @@
  * launch-token authentication untouched instead of locking anyone out.
  */
 
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+
 import {
   clearSessionCookie,
+  createSessionSecret,
   createSessionValue,
   deriveSessionSecret,
   equalStrings,
@@ -39,6 +44,8 @@ const MAX_BODY_BYTES = 16 * 1024
 const MAX_NEXT_LENGTH = 2048
 const MAX_CONCURRENT_VERIFICATIONS = 4
 const BASE_ORIGIN = 'http://dsh.invalid'
+const SECRET_FILE_NAME = 'session-secret'
+const SECRET_BYTES = 32
 const DAY_MS = 24 * 60 * 60 * 1000
 
 const DEFAULTS = Object.freeze({
@@ -70,7 +77,9 @@ export function apply(ctx, config) {
     return
   }
 
-  const secret = deriveSessionSecret(settings.passwordHash)
+  const installSecret = loadInstallSecret(report)
+  if (installSecret === undefined) return
+  const secret = deriveSessionSecret(settings.passwordHash, installSecret)
   const gate = createGate({ settings, secret, webServer, report })
 
   // Routes first: a route collision must fail the plugin before authentication
@@ -143,6 +152,11 @@ function readSettings(config, report) {
     ? value.cookieName
     : DEFAULTS.cookieName
   const theme = value.theme === 'light' || value.theme === 'dark' ? value.theme : DEFAULTS.theme
+  const trustedProxies = readTrustedProxies(value.trustedProxies)
+  if (trustedProxies === undefined) {
+    report.error('dsh-web-auth: config.trustedProxies must be an array of IP addresses; X-Forwarded-For is read only from them.')
+    return undefined
+  }
   return {
     username,
     passwordHash,
@@ -151,8 +165,25 @@ function readSettings(config, report) {
     lockMinutes,
     cookieName,
     theme,
+    trustedProxies,
     maxAgeMs: Math.floor(sessionDays * DAY_MS),
   }
+}
+
+/**
+ * The listeners allowed to name the client in X-Forwarded-For.
+ * @param {unknown} value
+ * @returns {string[] | undefined}
+ */
+function readTrustedProxies(value) {
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value)) return undefined
+  const addresses = []
+  for (const entry of value) {
+    if (typeof entry !== 'string' || entry.trim() === '') return undefined
+    addresses.push(normalizeIp(entry))
+  }
+  return addresses
 }
 
 /**
@@ -223,8 +254,8 @@ function createGate({ settings, secret, webServer, report }) {
     if (verify(request)) return true
     const next = nextTarget(request)
     const location = next === '' || next === '/'
-      ? LOGIN_PATH
-      : `${LOGIN_PATH}?next=${encodeURIComponent(next)}`
+      ? './login'
+      : `./login?next=${encodeURIComponent(next)}`
     response.writeHead(303, {
       location,
       'cache-control': 'no-store',
@@ -257,7 +288,7 @@ function createGate({ settings, secret, webServer, report }) {
 
     if (method === 'GET' || method === 'HEAD') {
       if (verify(req)) {
-        redirect(res, requestedTarget(req, '/'))
+        redirect(res, relativeLocation(requestedTarget(req, '/')))
         return
       }
       // The requested path lives in the query, not in the /login URL itself.
@@ -270,7 +301,7 @@ function createGate({ settings, secret, webServer, report }) {
       return
     }
 
-    const ip = clientIp(req)
+    const ip = clientIp(req, settings.trustedProxies)
     const lockedFor = lockRemaining(ip, Date.now())
     if (lockedFor > 0) {
       page(429, { error: 'locked' }, false, {
@@ -330,7 +361,7 @@ function createGate({ settings, secret, webServer, report }) {
     const expiresAt = now + settings.maxAgeMs
     const host = headerOf(req, 'host') ?? ''
     const value = createSessionValue(secret, { user: settings.username, host, expiresAt })
-    redirect(res, next === '' ? '/' : next, {
+    redirect(res, relativeLocation(next), {
       'set-cookie': formatSessionCookie(settings.cookieName, value, {
         maxAgeSeconds: Math.floor(settings.maxAgeMs / 1000),
         expiresAt,
@@ -350,7 +381,7 @@ function createGate({ settings, secret, webServer, report }) {
     // Only a request that actually carries this browser's session may clear it.
     // A cross-site image or link arrives without the Strict cookie, so it can
     // no longer force a logout.
-    redirect(res, LOGIN_PATH, verify(req)
+    redirect(res, './login', verify(req)
       ? { 'set-cookie': clearSessionCookie(settings.cookieName, secure()) }
       : {})
   }
@@ -469,12 +500,83 @@ async function readBody(req, limit) {
 }
 
 /**
+ * The address a rate-limit bucket is charged to. Only a listed proxy may name
+ * the client, and only through the rightmost X-Forwarded-For entry it appended:
+ * entries to its left are whatever the client claimed.
  * @param {import('node:http').IncomingMessage} req
+ * @param {readonly string[]} trustedProxies
  * @returns {string}
  */
-function clientIp(req) {
-  const address = req.socket?.remoteAddress ?? ''
-  return address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : (address || 'unknown')
+function clientIp(req, trustedProxies) {
+  const peer = normalizeIp(req.socket?.remoteAddress ?? '')
+  if (peer === '') return 'unknown'
+  if (!trustedProxies.includes(peer)) return peer
+  const forwarded = headerOf(req, 'x-forwarded-for')
+  if (forwarded === undefined) return peer
+  const candidate = forwarded.split(',').at(-1)?.trim() ?? ''
+  if (!/^[0-9A-Fa-f:.]{2,45}$/.test(candidate)) return peer
+  return normalizeIp(candidate)
+}
+
+/**
+ * One spelling for an IP literal: lower case, without the IPv4-mapped prefix a
+ * dual-stack listener reports.
+ * @param {unknown} value
+ * @returns {string}
+ */
+function normalizeIp(value) {
+  const address = String(value).trim().toLowerCase()
+  return address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
+}
+
+/**
+ * The per-install signing secret, created on first use below `$DSH_HOME`.
+ * Deleting the file rotates the secret and drops every session.
+ * @param {ReturnType<typeof makeReporter>} report
+ * @returns {Buffer | undefined}
+ */
+function loadInstallSecret(report) {
+  const path = join(dshHome(), 'dsh-web-auth', SECRET_FILE_NAME)
+  try {
+    const stored = Buffer.from(readFileSync(path, 'utf8').trim(), 'base64url')
+    if (stored.length === SECRET_BYTES) return stored
+    report.warn(`dsh-web-auth: ${path} does not hold a ${SECRET_BYTES}-byte secret; regenerating it drops every session.`)
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      report.error(`dsh-web-auth: cannot read the session secret at ${path}.`, error)
+      return undefined
+    }
+  }
+  const created = createSessionSecret()
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, `${created.toString('base64url')}\n`, { mode: 0o600 })
+  } catch (error) {
+    report.error(`dsh-web-auth: cannot create the session secret at ${path}; password login stays DISABLED.`, error)
+    return undefined
+  }
+  return created
+}
+
+/**
+ * `$DSH_HOME`, or `~/.dsh`, as the harness itself resolves it.
+ * @returns {string}
+ */
+function dshHome() {
+  const configured = process.env.DSH_HOME?.trim()
+  return configured === undefined || configured === '' ? join(homedir(), '.dsh') : configured
+}
+
+/**
+ * A Location relative to the URL the browser asked for. A mount proxy serves
+ * the app under a prefix and strips it before this plugin sees the request, so
+ * an absolute `/login` would walk out of the mount.
+ * @param {string} next
+ * @returns {string}
+ */
+function relativeLocation(next) {
+  if (next === '' || next === '/') return './'
+  return `./${next.slice(1)}`
 }
 
 /**

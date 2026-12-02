@@ -260,7 +260,7 @@ export function renderLoginPage({
 <main>
   <div class="wordmark" role="img" aria-label="DeepSeek Harness">${BRAND_WORDMARK_SVG}</div>
   ${alert}
-  <form method="post" action="/login" autocomplete="on" novalidate>
+  <form method="post" action="login" autocomplete="on" novalidate>
     ${nextField}
     <div class="field">
       <label for="username">${copy.username}</label>

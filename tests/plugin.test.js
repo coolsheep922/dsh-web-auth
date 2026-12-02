@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { apply } from '../index.js'
 import { hashPassword } from '../src/session.js'
@@ -9,7 +12,15 @@ const PASSWORD = 's3cret-pass'
 
 const silent = { info() {}, warn() {}, error() {} }
 
-async function setup(overrides = {}) {
+/** Each case gets its own $DSH_HOME so the install secret never crosses over. */
+function isolateHome() {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-web-auth-test-'))
+  process.env.DSH_HOME = home
+  return home
+}
+
+async function setup(overrides = {}, home = isolateHome()) {
+  process.env.DSH_HOME = home
   const passwordHash = await hashPassword(PASSWORD)
   const routes = new Map()
   const effects = []
@@ -35,7 +46,7 @@ async function setup(overrides = {}) {
   ctx.connection = connection
   ctx.webServer = webServer
   apply(ctx, { username: 'admin', passwordHash, ...overrides })
-  return { connection, original, routes, effects, passwordHash }
+  return { connection, original, routes, effects, passwordHash, home }
 }
 
 function dispose(effects) {
@@ -106,7 +117,7 @@ test('an unauthenticated index request redirects to /login without leaking the t
   )
   assert.equal(admitted, false)
   assert.equal(res.out.status, 303)
-  assert.equal(res.out.headers.location, '/login?next=%2Freports')
+  assert.equal(res.out.headers.location, './login?next=%2Freports')
   dispose(effects)
 })
 
@@ -118,6 +129,7 @@ test('the login page is served without a session', async () => {
   assert.match(res.out.headers['content-type'], /text\/html/)
   assert.match(String(res.out.body), /name="username"/)
   assert.match(String(res.out.body), /novalidate/)
+  assert.match(String(res.out.body), /action="login"/)
   assert.match(String(res.out.headers['content-security-policy']), /default-src 'none'/)
   dispose(effects)
 })
@@ -169,7 +181,7 @@ test('a correct password sets a session cookie that admits the request', async (
   }), res)
 
   assert.equal(res.out.status, 303)
-  assert.equal(res.out.headers.location, '/reports')
+  assert.equal(res.out.headers.location, './reports')
   assert.match(res.out.headers['set-cookie'], /HttpOnly/)
   assert.match(res.out.headers['set-cookie'], /SameSite=Strict/)
   assert.match(res.out.headers['set-cookie'], /; Secure/)
@@ -202,7 +214,7 @@ test('open redirects and login loops are refused', async () => {
     const form = new URLSearchParams({ username: 'admin', password: PASSWORD, next })
     await routes.get('/login').handler(nodeRequest({ method: 'POST', url: '/login', body: form.toString() }), res)
     assert.equal(res.out.status, 303, next)
-    assert.equal(res.out.headers.location, '/', next)
+    assert.equal(res.out.headers.location, './', next)
   }
   dispose(effects)
 })
@@ -275,6 +287,7 @@ test('an unknown username is refused exactly like a wrong password', async () =>
 
 test('a listener without TLS warns that the cookie cannot be Secure', async () => {
   const warnings = []
+  isolateHome()
   const passwordHash = await hashPassword(PASSWORD)
   const connection = {
     browserAuth: {
@@ -310,7 +323,7 @@ test('logout clears a session but ignores a cross-site request without one', asy
   const signedIn = response()
   await routes.get('/logout').handler(nodeRequest({ url: '/logout', headers: { cookie } }), signedIn)
   assert.equal(signedIn.out.status, 303)
-  assert.equal(signedIn.out.headers.location, '/login')
+  assert.equal(signedIn.out.headers.location, './login')
   assert.match(signedIn.out.headers['set-cookie'], /Max-Age=0/)
 
   // A cross-site hit carries no Strict cookie; it must not clear anything.
@@ -344,4 +357,86 @@ test('an invalid config leaves the original authentication untouched', async () 
   apply(ctx, { username: 'admin', passwordHash: 'garbage' })
   assert.equal(connection.browserAuth, original)
   assert.equal(routes.size, 0)
+})
+
+test('the signing secret comes from the install, not from the password hash alone', async () => {
+  const first = await setup()
+  const login = response()
+  await first.routes.get('/login').handler(nodeRequest({
+    method: 'POST',
+    url: '/login',
+    body: new URLSearchParams({ username: 'admin', password: PASSWORD }).toString(),
+  }), login)
+  const cookie = sessionCookie(login.out)
+
+  // Same password, another $DSH_HOME: a different install secret must not verify it.
+  const other = await setup({ passwordHash: first.passwordHash })
+  assert.equal(other.connection.browserAuth.isAuthenticated({ headers: { host: HOST, cookie } }), false)
+
+  // Same install and password: the cookie keeps working.
+  const same = await setup({ passwordHash: first.passwordHash }, first.home)
+  assert.equal(same.connection.browserAuth.isAuthenticated({ headers: { host: HOST, cookie } }), true)
+
+  // Same install, new password: every session is dropped.
+  const changed = await setup({}, first.home)
+  assert.equal(changed.connection.browserAuth.isAuthenticated({ headers: { host: HOST, cookie } }), false)
+
+  for (const context of [first, other, same, changed]) dispose(context.effects)
+})
+
+test('a trusted proxy names the rate-limit client; an untrusted peer cannot', async () => {
+  const proxied = await setup({ maxFailures: 2, lockMinutes: 1, trustedProxies: ['127.0.0.1'] })
+  const attempt = async (ip, forwarded, context = proxied) => {
+    const res = response()
+    await context.routes.get('/login').handler(nodeRequest({
+      method: 'POST',
+      url: '/login',
+      ip,
+      headers: forwarded === undefined ? {} : { 'x-forwarded-for': forwarded },
+      body: new URLSearchParams({ username: 'admin', password: 'nope' }).toString(),
+    }), res)
+    return res
+  }
+
+  await attempt('127.0.0.1', '203.0.113.7')
+  await attempt('127.0.0.1', '203.0.113.7')
+  assert.equal((await attempt('127.0.0.1', '203.0.113.7')).out.status, 429)
+  // Another client behind the same proxy keeps its own bucket.
+  assert.equal((await attempt('127.0.0.1', '203.0.113.8')).out.status, 401)
+  dispose(proxied.effects)
+
+  // Without the peer listed, a header claim never buys another bucket.
+  const direct = await setup({ maxFailures: 2, lockMinutes: 1 })
+  await attempt('198.51.100.9', '203.0.113.7', direct)
+  await attempt('198.51.100.9', '203.0.113.8', direct)
+  assert.equal((await attempt('198.51.100.9', '203.0.113.9', direct)).out.status, 429)
+  dispose(direct.effects)
+})
+
+test('every redirect stays relative so a prefix mount keeps the flow inside it', async () => {
+  const { connection, routes, effects } = await setup()
+  const locations = []
+
+  const index = response()
+  connection.browserAuth.authorizeIndex(fetchRequest('https://localhost:3080/session/1'), index)
+  locations.push(index.out.headers.location)
+
+  const page = response()
+  await routes.get('/login').handler(nodeRequest({ url: '/login?next=%2Fsession%2F1' }), page)
+  assert.match(String(page.out.body), /action="login"/)
+
+  const posted = response()
+  await routes.get('/login').handler(nodeRequest({
+    method: 'POST',
+    url: '/login',
+    body: new URLSearchParams({ username: 'admin', password: PASSWORD, next: '/session/1' }).toString(),
+  }), posted)
+  locations.push(posted.out.headers.location)
+
+  const logout = response()
+  await routes.get('/logout').handler(nodeRequest({ url: '/logout' }), logout)
+  locations.push(logout.out.headers.location)
+
+  for (const location of locations) assert.equal(location.startsWith('/'), false, location)
+  dispose(effects)
 })

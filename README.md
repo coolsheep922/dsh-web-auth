@@ -44,6 +44,11 @@ printf '%s' '你的密码' | node tools/hash-password.js --stdin
 | `maxFailures` | `5` | 同一 IP 连续失败多少次后锁定 |
 | `lockMinutes` | `10` | 锁定时长（分钟） |
 | `theme` | `auto` | 登录页配色：`auto` 跟随浏览器 `prefers-color-scheme`，或固定 `light` / `dark` |
+| `trustedProxies` | `[]` | 允许代表客户端说话的代理地址（见下） |
+
+会话签名密钥由两部分合成：`$DSH_HOME/dsh-web-auth/session-secret` 里随机生成的 32 字节
+（首次启动自动创建，权限 `0600`）和 `passwordHash`。所以只泄漏配置文件也伪造不了 Cookie，
+而**改密码仍然会踢掉所有会话**。想强制轮换会话，删掉这个文件重启即可。
 
 登录页的文案跟随浏览器 `Accept-Language`（中文/英文），配色使用 dsh 官方
 `design-platform.css` 里的 token 值（白底/`#151517` 深底、`#0f1115` 黑按钮/`#f9fafb` 白按钮、
@@ -88,6 +93,9 @@ cp -r /path/to/dsh-web-auth ~/.dsh/profiles/web/node_modules/dsh-web-auth
 
 > 同一个 profile 只用一种方式：方式 A 的 bundle patch 已经插入过这一行，
 > 不要再写一条 `insert`，否则 row id 重复会加载失败。
+
+首次启动会在 `$DSH_HOME/dsh-web-auth/` 下生成 `session-secret`（32 字节，`0600`）。
+`$DSH_HOME` 必须可写，否则插件会记录错误并保持禁用（原生 token 登录仍然可用）。
 
 ### 重启与观察
 
@@ -139,16 +147,21 @@ curl -k -s -i --http1.1 --max-time 5 \
 
 ## 安全说明与边界
 
-- 密码只以 scrypt 哈希存在 profile 的 patch 里；会话 Cookie 用从该哈希派生的密钥做 HMAC，
-  **改密码 = 所有旧会话立即失效**。
+- 密码只以 scrypt 哈希存在 profile 的 patch 里；会话 Cookie 用 `HMAC(安装密钥, passwordHash)` 做签名，
+  缺任一部分都伪造不出来，**改密码 = 所有旧会话立即失效**。
 - Cookie：`HttpOnly`、`SameSite=Strict`、`Path=/`，HTTPS 监听时带 `Secure`；签名绑定 `Host`（含端口）。
 - 登录失败按 IP 限速，默认 5 次锁 10 分钟（内存状态，重启清零）。
+- **反向代理**：默认只认 `socket.remoteAddress`。前面加 Caddy/Nginx 后所有请求都会来自 `127.0.0.1`，
+  限流会退化成全体共享 —— 必须配 `trustedProxies: ['127.0.0.1']`（或 `::1`），插件才会读
+  `X-Forwarded-For` 的最右一项（代理自己追加的那个，左边的值客户端可以随便写）。
+- **子路径部署**：表单 `action="login"`、登录/登出跳转都是相对地址（`./login`、`./`），
+  所以挂在 `/tools/dsh/` 这类前缀下的代理能正常工作；代理需要在转发前剥掉前缀。
 - `/connect` 与 API token 通道被**主动关闭**：外部 SDK/脚本客户端会收到 401。
   浏览器 Web UI 不使用它。
 - 静态资源与 `/plugins/*` 客户端 bundle 仍和 dsh 原生一样是公开的；本插件保护的是
   首页、`/api` 和 WebSocket，不额外加密静态文件。
 - 单用户，没有用户管理、2FA、Passkey、登出按钮（`GET /logout` 可清 Cookie）。
-- 登录页路径固定为 `/login`，假定应用挂在根路径；子路径部署需要改 `LOGIN_PATH`。
+- 登录路由固定为 `/login`，但页面里的表单与跳转都用相对地址，可挂在路径前缀下（见上）。
 - 依赖 rc.5 的 `connection.browserAuth` 内部形状；升级 dsh 后先看 journal 里是
   `active` 还是 `DISABLED`，不要假设升级后仍然生效。
 
@@ -159,4 +172,5 @@ npm test
 ```
 
 覆盖：scrypt 哈希往返、会话签名/篡改/过期/Host 绑定、Cookie 序列化、
-替换与恢复、首页 303、登录成功/失败/锁定、`/logout`、API token 拒绝、无效配置不接管。
+替换与恢复、首页 303、登录成功/失败/锁定、`/logout`、API token 拒绝、无效配置不接管、
+安装密钥与密码双重派生、`trustedProxies` 的 `X-Forwarded-For` 处理、相对跳转。

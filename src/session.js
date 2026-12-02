@@ -3,7 +3,7 @@
  * Node built-ins only: scrypt for passwords, HMAC-SHA256 for session cookies.
  */
 
-import { createHash, createHmac, randomBytes, scrypt as scryptCallback, scryptSync, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto'
 import { promisify } from 'node:util'
 
 const scrypt = promisify(scryptCallback)
@@ -100,18 +100,23 @@ export async function verifyPassword(password, encoded) {
 }
 
 /**
- * Derive the cookie signing key from the password hash. Changing the password
- * therefore invalidates every existing session.
+ * Derive the cookie-signing key from the password hash and the install's
+ * random secret. Both are required: a leaked configuration alone cannot forge a
+ * session, and changing the password still invalidates every existing session.
  * @param {string} passwordHash
+ * @param {Buffer} secret - the 32 bytes stored beside the profile.
  * @returns {Buffer}
  */
-export function deriveSessionSecret(passwordHash) {
-  return scryptSync(String(passwordHash), 'dsh-web-auth/session/v1', KEY_BYTES, {
-    N: SCRYPT_N,
-    r: SCRYPT_R,
-    p: SCRYPT_P,
-    maxmem: SCRYPT_MAXMEM,
-  })
+export function deriveSessionSecret(passwordHash, secret) {
+  return createHmac('sha256', secret).update(`dsh-web-auth/session/v2\n${passwordHash}`).digest()
+}
+
+/**
+ * A fresh per-install secret to persist below `$DSH_HOME`.
+ * @returns {Buffer}
+ */
+export function createSessionSecret() {
+  return randomBytes(32)
 }
 
 /**
